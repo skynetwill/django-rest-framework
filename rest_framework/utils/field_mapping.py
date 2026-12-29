@@ -278,7 +278,7 @@ def get_relation_kwargs(field_name, relation_info):
     if to_field:
         kwargs['to_field'] = to_field
 
-    limit_choices_to = model_field and model_field.get_limit_choices_to()
+    limit_choices_to = model_field and not reverse and model_field.get_limit_choices_to()
     if limit_choices_to:
         if not isinstance(limit_choices_to, models.Q):
             limit_choices_to = models.Q(**limit_choices_to)
@@ -287,6 +287,15 @@ def get_relation_kwargs(field_name, relation_info):
     if has_through_model:
         kwargs['read_only'] = True
         kwargs.pop('queryset', None)
+
+    if model_field and reverse:
+        if not to_many:
+            remote_field = model_field.field
+            if remote_field.null:
+                kwargs['allow_null'] = True
+            if remote_field.blank or remote_field.null:
+                kwargs['required'] = False
+        return kwargs
 
     if model_field:
         if model_field.verbose_name and needs_label(model_field, field_name):

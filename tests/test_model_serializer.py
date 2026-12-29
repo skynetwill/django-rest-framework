@@ -886,6 +886,87 @@ class TestRelationalFieldMappings(TestCase):
         """)
         self.assertEqual(repr(TestSerializer()), expected)
 
+    def test_pk_reverse_nullable_one_to_one(self):
+        class ReverseOneToOneTarget(models.Model):
+            pass
+
+        class ReverseNullableOneToOneSource(models.Model):
+            target = models.OneToOneField(
+                ReverseOneToOneTarget,
+                null=True,
+                blank=True,
+                on_delete=models.SET_NULL,
+                related_name='owning_source',
+            )
+
+        class TestSerializer(serializers.ModelSerializer):
+            class Meta:
+                model = ReverseOneToOneTarget
+                fields = ('id', 'owning_source')
+
+        expected = dedent("""
+            TestSerializer():
+                id = IntegerField(label='ID', read_only=True)
+                owning_source = PrimaryKeyRelatedField(allow_null=True, queryset=ReverseNullableOneToOneSource.objects.all(), required=False)
+        """)
+        self.assertEqual(repr(TestSerializer()), expected)
+        self.assertTrue(TestSerializer(data={'owning_source': None}).is_valid())
+        self.assertTrue(TestSerializer(data={}).is_valid())
+
+    def test_pk_reverse_blank_one_to_one(self):
+        class BlankReverseOneToOneTarget(models.Model):
+            pass
+
+        class BlankOneToOneSource(models.Model):
+            target = models.OneToOneField(
+                BlankReverseOneToOneTarget,
+                null=False,
+                blank=True,
+                on_delete=models.CASCADE,
+                related_name='owning_source',
+            )
+
+        class TestSerializer(serializers.ModelSerializer):
+            class Meta:
+                model = BlankReverseOneToOneTarget
+                fields = ('id', 'owning_source')
+
+        expected = dedent("""
+            TestSerializer():
+                id = IntegerField(label='ID', read_only=True)
+                owning_source = PrimaryKeyRelatedField(queryset=BlankOneToOneSource.objects.all(), required=False)
+        """)
+        self.assertEqual(repr(TestSerializer()), expected)
+        self.assertTrue(TestSerializer(data={}).is_valid())
+        self.assertFalse(TestSerializer(data={'owning_source': None}).is_valid())
+
+    def test_pk_reverse_null_only_one_to_one(self):
+        class NullOnlyReverseOneToOneTarget(models.Model):
+            pass
+
+        class NullOnlyOneToOneSource(models.Model):
+            target = models.OneToOneField(
+                NullOnlyReverseOneToOneTarget,
+                null=True,
+                blank=False,
+                on_delete=models.SET_NULL,
+                related_name='owning_source',
+            )
+
+        class TestSerializer(serializers.ModelSerializer):
+            class Meta:
+                model = NullOnlyReverseOneToOneTarget
+                fields = ('id', 'owning_source')
+
+        expected = dedent("""
+            TestSerializer():
+                id = IntegerField(label='ID', read_only=True)
+                owning_source = PrimaryKeyRelatedField(allow_null=True, queryset=NullOnlyOneToOneSource.objects.all(), required=False)
+        """)
+        self.assertEqual(repr(TestSerializer()), expected)
+        self.assertTrue(TestSerializer(data={'owning_source': None}).is_valid())
+        self.assertTrue(TestSerializer(data={}).is_valid())
+
     def test_pk_reverse_many_to_many(self):
         class TestSerializer(serializers.ModelSerializer):
             class Meta:

@@ -110,7 +110,7 @@ def _get_reverse_relationships(opts):
     for relation in all_related_objects:
         accessor_name = relation.get_accessor_name()
         reverse_relations[accessor_name] = RelationInfo(
-            model_field=None,
+            model_field=relation,
             related_model=relation.related_model,
             to_many=relation.field.remote_field.multiple,
             to_field=_get_to_field(relation.field),
@@ -123,7 +123,7 @@ def _get_reverse_relationships(opts):
     for relation in all_related_many_to_many_objects:
         accessor_name = relation.get_accessor_name()
         reverse_relations[accessor_name] = RelationInfo(
-            model_field=None,
+            model_field=relation,
             related_model=relation.related_model,
             to_many=True,
             # manytomany do not have to_fields

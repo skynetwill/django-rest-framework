@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from django.apps import apps
+from django.contrib import admin
 from django.contrib.admin import site
 from django.contrib.admin.utils import get_deleted_objects
 from django.contrib.auth.models import Permission, User
@@ -11,7 +12,8 @@ from django.core.management import CommandError, call_command
 from django.db import IntegrityError, connection, models
 from django.db.models.signals import post_delete
 from django.db.utils import ConnectionDoesNotExist
-from django.test import RequestFactory, TestCase, modify_settings, override_settings
+from django.test import Client, RequestFactory, TestCase, modify_settings, override_settings
+from django.urls import NoReverseMatch, path, reverse
 
 from rest_framework.authtoken.admin import TokenAdmin
 from rest_framework.authtoken.management.commands.drf_create_token import (
@@ -73,6 +75,9 @@ class AuthTokenTests(TestCase):
         class EmailUser(User):
             USERNAME_FIELD = 'email'
             username = None
+
+            class Meta:
+                proxy = True
 
         for user_model in (User, EmailUser):
             with (
@@ -285,8 +290,6 @@ class AuthTokenTests(TestCase):
         assert perms_needed == set()
 
     def test_admin_app_list_does_not_duplicate_token(self):
-        from django.urls import path
-
         class AdminURLConf:
             urlpatterns = [path('admin/', self.site.urls)]
 
@@ -298,6 +301,202 @@ class AuthTokenTests(TestCase):
             app_list = self.site.get_app_list(request, app_label='authtoken')
         assert len(app_list) == 1
         assert [m['object_name'] for m in app_list[0]['models']] == ['TokenProxy']
+
+
+def make_admin_token_holder_model():
+    class AdminTokenHolder(models.Model):
+        token = models.ForeignKey(Token, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = 'authtoken'
+
+    return AdminTokenHolder
+
+
+class AdminTokenHolderAdmin(admin.ModelAdmin):
+    pass
+
+
+class AdminTokenHolderRawIdAdmin(admin.ModelAdmin):
+    raw_id_fields = ('token',)
+
+
+class AuthTokenAdminViewTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.admin_token_holder_model = make_admin_token_holder_model()
+        with connection.schema_editor() as editor:
+            editor.create_model(cls.admin_token_holder_model)
+        admin.site.register(cls.admin_token_holder_model, AdminTokenHolderAdmin)
+        super().setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        admin.site.unregister(cls.admin_token_holder_model)
+        with connection.schema_editor() as editor:
+            editor.delete_model(cls.admin_token_holder_model)
+        del apps.all_models['authtoken']['admintokenholder']
+        apps.clear_cache()
+
+    def setUp(self):
+        self.site = site
+        self.user = User.objects.create_user(username='test_user')
+        self.token = Token.objects.create(key='test token', user=self.user)
+        self.admin_urlconf = self._admin_urlconf()
+
+    def _admin_urlconf(self):
+        class AdminURLConf:
+            urlpatterns = [path('admin/', self.site.urls)]
+
+        return AdminURLConf
+
+    def _staff_user(self, username, *codenames):
+        staff = User.objects.create_user(username=username, password='pw', is_staff=True)
+        for app_label, codename in codenames:
+            staff.user_permissions.add(
+                Permission.objects.get(codename=codename, content_type__app_label=app_label)
+            )
+        return staff
+
+    def test_hidden_token_admin_urls_reverse_without_exposing_key(self):
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            assert reverse('admin:authtoken_token_changelist') == '/admin/authtoken/token/'
+            assert reverse('admin:authtoken_token_add') == '/admin/authtoken/token/add/'
+            with pytest.raises(NoReverseMatch):
+                reverse('admin:authtoken_token_change', args=(self.token.key,))
+
+    def test_hidden_token_changelist_denies_access_and_does_not_list_keys(self):
+        superuser = User.objects.create_superuser(
+            username='admin', email='admin@example.com', password='pw'
+        )
+        client = Client()
+        client.force_login(superuser)
+
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            response = client.get('/admin/authtoken/token/')
+
+        assert response.status_code == 403
+        assert self.token.key not in response.content.decode()
+
+    def test_staff_without_token_delete_perm_cannot_delete_user_with_token(self):
+        helpdesk = self._staff_user('helpdesk', ('auth', 'delete_user'))
+        client = Client()
+        client.force_login(helpdesk)
+        delete_url = f'/admin/auth/user/{self.user.pk}/delete/'
+
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            get_response = client.get(delete_url)
+            post_response = client.post(delete_url, {'post': 'yes'})
+
+        assert get_response.status_code == 200
+        assert 'Cannot delete' in get_response.content.decode()
+        assert f'/{self.token.key}/' not in get_response.content.decode()
+        assert post_response.status_code == 403
+        assert User.objects.filter(pk=self.user.pk).exists()
+        assert Token.objects.filter(key=self.token.key).exists()
+
+    def test_staff_with_delete_token_can_delete_user_with_token(self):
+        helpdesk = self._staff_user(
+            'helpdesk', ('auth', 'delete_user'), ('authtoken', 'delete_token')
+        )
+        client = Client()
+        client.force_login(helpdesk)
+        delete_url = f'/admin/auth/user/{self.user.pk}/delete/'
+
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            get_response = client.get(delete_url)
+            post_response = client.post(delete_url, {'post': 'yes'})
+
+        assert get_response.status_code == 200
+        assert 'Cannot delete' not in get_response.content.decode()
+        assert post_response.status_code == 302
+        assert not User.objects.filter(pk=self.user.pk).exists()
+        assert not Token.objects.filter(key=self.token.key).exists()
+
+    def test_staff_with_delete_tokenproxy_can_delete_user_with_token(self):
+        helpdesk = self._staff_user(
+            'helpdesk', ('auth', 'delete_user'), ('authtoken', 'delete_tokenproxy')
+        )
+        client = Client()
+        client.force_login(helpdesk)
+        delete_url = f'/admin/auth/user/{self.user.pk}/delete/'
+
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            get_response = client.get(delete_url)
+            post_response = client.post(delete_url, {'post': 'yes'})
+
+        assert get_response.status_code == 200
+        assert 'Cannot delete' not in get_response.content.decode()
+        assert post_response.status_code == 302
+        assert not User.objects.filter(pk=self.user.pk).exists()
+        assert not Token.objects.filter(key=self.token.key).exists()
+
+    def test_superuser_can_delete_user_with_token(self):
+        superuser = User.objects.create_superuser(
+            username='admin', email='admin@example.com', password='pw'
+        )
+        client = Client()
+        client.force_login(superuser)
+        delete_url = f'/admin/auth/user/{self.user.pk}/delete/'
+
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            get_response = client.get(delete_url)
+            post_response = client.post(delete_url, {'post': 'yes'})
+
+        assert get_response.status_code == 200
+        assert 'Cannot delete' not in get_response.content.decode()
+        assert post_response.status_code == 302
+        assert not User.objects.filter(pk=self.user.pk).exists()
+        assert not Token.objects.filter(key=self.token.key).exists()
+
+    def test_fk_admin_form_pointing_to_token_does_not_raise_noreversematch(self):
+        holder = self.admin_token_holder_model.objects.create(token=self.token)
+        superuser = User.objects.create_superuser(
+            username='admin', email='admin@example.com', password='pw'
+        )
+        client = Client()
+        client.force_login(superuser)
+
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            add_response = client.get('/admin/authtoken/admintokenholder/add/')
+            change_response = client.get(
+                f'/admin/authtoken/admintokenholder/{holder.pk}/change/'
+            )
+
+        assert add_response.status_code == 200
+        assert change_response.status_code == 200
+        assert f'/admin/authtoken/token/{self.token.key}/' not in change_response.content.decode()
+
+    def test_raw_id_fk_admin_form_pointing_to_token_does_not_raise_noreversematch(self):
+        self.site.unregister(self.admin_token_holder_model)
+        self.site.register(self.admin_token_holder_model, AdminTokenHolderRawIdAdmin)
+        self.admin_urlconf = self._admin_urlconf()
+
+        def restore_default_admin():
+            if self.site.is_registered(self.admin_token_holder_model):
+                self.site.unregister(self.admin_token_holder_model)
+            self.site.register(self.admin_token_holder_model, AdminTokenHolderAdmin)
+
+        self.addCleanup(restore_default_admin)
+
+        holder = self.admin_token_holder_model.objects.create(token=self.token)
+        superuser = User.objects.create_superuser(
+            username='admin', email='admin@example.com', password='pw'
+        )
+        client = Client()
+        client.force_login(superuser)
+
+        with override_settings(ROOT_URLCONF=self.admin_urlconf):
+            add_response = client.get('/admin/authtoken/admintokenholder/add/')
+            change_response = client.get(
+                f'/admin/authtoken/admintokenholder/{holder.pk}/change/'
+            )
+
+        assert add_response.status_code == 200
+        assert change_response.status_code == 200
+        assert '/admin/authtoken/token/' in add_response.content.decode()
+        assert f'/admin/authtoken/token/{self.token.key}/' not in change_response.content.decode()
 
 
 class TokenProxyCascadeTests(TestCase):

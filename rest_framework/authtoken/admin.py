@@ -6,7 +6,7 @@ from django.core.exceptions import ValidationError
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
 
-from rest_framework.authtoken.models import TokenProxy
+from rest_framework.authtoken.models import Token, TokenProxy
 
 User = get_user_model()
 
@@ -46,3 +46,28 @@ class TokenAdmin(admin.ModelAdmin):
             return queryset.get(user=user)
         except (queryset.model.DoesNotExist, User.DoesNotExist, ValidationError, ValueError):
             return None
+
+
+@admin.register(Token)
+class TokenDeletePermissionAdmin(admin.ModelAdmin):
+    """
+    Hidden registration for the concrete `Token` model so Django admin's
+    `get_deleted_objects()` checks delete permissions when a `User` with a
+    token is deleted, without exposing token keys in admin URLs or duplicating
+    the `TokenProxy` entry in the admin index.
+    """
+    def get_urls(self):
+        return []
+
+    def has_module_permission(self, request):
+        return False
+
+    def get_model_perms(self, request):
+        return {}
+
+    def has_delete_permission(self, request, obj=None):
+        if self.admin_site.is_registered(TokenProxy):
+            token_proxy_admin = self.admin_site.get_model_admin(TokenProxy)
+            if token_proxy_admin.has_delete_permission(request, obj):
+                return True
+        return super().has_delete_permission(request, obj)

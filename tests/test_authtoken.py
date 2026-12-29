@@ -5,12 +5,13 @@ from unittest.mock import patch
 import pytest
 from django.apps import apps
 from django.contrib.admin import site
-from django.contrib.auth.models import User
+from django.contrib.admin.utils import get_deleted_objects
+from django.contrib.auth.models import Permission, User
 from django.core.management import CommandError, call_command
 from django.db import IntegrityError, connection, models
 from django.db.models.signals import post_delete
 from django.db.utils import ConnectionDoesNotExist
-from django.test import TestCase, modify_settings, override_settings
+from django.test import RequestFactory, TestCase, modify_settings, override_settings
 
 from rest_framework.authtoken.admin import TokenAdmin
 from rest_framework.authtoken.management.commands.drf_create_token import (
@@ -229,6 +230,74 @@ class AuthTokenTests(TestCase):
         token_admin.delete_model(object(), proxy)
 
         assert not Token.objects.exists()
+
+    def test_deleting_user_with_token_requires_token_delete_permission(self):
+        helpdesk = User.objects.create_user(username='helpdesk', is_staff=True)
+        helpdesk.user_permissions.add(
+            Permission.objects.get(codename='delete_user', content_type__app_label='auth')
+        )
+        request = RequestFactory().get('/')
+        request.user = helpdesk
+
+        to_delete, _, perms_needed, _ = get_deleted_objects([self.user], request, self.site)
+
+        assert 'token' in {str(p).lower() for p in perms_needed}
+        # Ensure token key is not exposed in an admin change URL
+        assert f'/{self.token.key}/' not in str(to_delete)
+
+    def test_deleting_user_with_token_allowed_with_delete_token_permission(self):
+        helpdesk = User.objects.create_user(username='helpdesk', is_staff=True)
+        helpdesk.user_permissions.add(
+            Permission.objects.get(codename='delete_user', content_type__app_label='auth'),
+            Permission.objects.get(codename='delete_token', content_type__app_label='authtoken'),
+        )
+        request = RequestFactory().get('/')
+        request.user = helpdesk
+
+        _, _, perms_needed, _ = get_deleted_objects([self.user], request, self.site)
+
+        assert perms_needed == set()
+
+    def test_deleting_user_with_token_allowed_with_delete_tokenproxy_permission(self):
+        helpdesk = User.objects.create_user(username='helpdesk', is_staff=True)
+        helpdesk.user_permissions.add(
+            Permission.objects.get(codename='delete_user', content_type__app_label='auth'),
+            Permission.objects.get(codename='delete_tokenproxy', content_type__app_label='authtoken'),
+        )
+        request = RequestFactory().get('/')
+        request.user = helpdesk
+
+        _, _, perms_needed, _ = get_deleted_objects([self.user], request, self.site)
+
+        assert perms_needed == set()
+
+    def test_deleting_user_without_token_does_not_require_token_permission(self):
+        user_without_token = User.objects.create_user(username='no_token_user')
+        helpdesk = User.objects.create_user(username='helpdesk', is_staff=True)
+        helpdesk.user_permissions.add(
+            Permission.objects.get(codename='delete_user', content_type__app_label='auth')
+        )
+        request = RequestFactory().get('/')
+        request.user = helpdesk
+
+        _, _, perms_needed, _ = get_deleted_objects([user_without_token], request, self.site)
+
+        assert perms_needed == set()
+
+    def test_admin_app_list_does_not_duplicate_token(self):
+        from django.urls import path
+
+        class AdminURLConf:
+            urlpatterns = [path('admin/', self.site.urls)]
+
+        superuser = User.objects.create_superuser(username='admin', email='admin@example.com', password='pw')
+        request = RequestFactory().get('/')
+        request.user = superuser
+
+        with override_settings(ROOT_URLCONF=AdminURLConf):
+            app_list = self.site.get_app_list(request, app_label='authtoken')
+        assert len(app_list) == 1
+        assert [m['object_name'] for m in app_list[0]['models']] == ['TokenProxy']
 
 
 class TokenProxyCascadeTests(TestCase):
